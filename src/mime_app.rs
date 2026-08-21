@@ -64,6 +64,30 @@ pub async fn watch(mut emitter: impl FnMut() + 'static + Send) {
     }
 }
 
+// %u/%U field codes expect a URI rather than a plain path. For files on GVFS remote
+// mounts (e.g. smb://, sftp://), the path handed around internally is the local FUSE
+// path (e.g. /run/user/1000/gvfs/smb-share:server=...). Passing that FUSE path to an
+// app that asked for a URI (like LibreOffice) makes the app access the file through
+// the FUSE layer instead of its own native VFS backend, which can break remote
+// document locking (showing bogus "locked by Unknown User" dialogs). Resolving the
+// FUSE path back to its native URI lets such apps use their own remote VFS support,
+// matching how other file managers (e.g. Nautilus) launch apps for remote files.
+#[cfg(feature = "gvfs")]
+fn remote_uri_for_path(path: &Path) -> Option<String> {
+    use gio::prelude::FileExt;
+
+    let file = gio::File::for_path(path);
+    let uri = file.uri();
+    // Only use the resolved URI if it actually points to a non-local (e.g. gvfs)
+    // backend; otherwise keep using the plain path as before.
+    (!uri.starts_with("file://")).then(|| uri.to_string())
+}
+
+#[cfg(not(feature = "gvfs"))]
+fn remote_uri_for_path(_path: &Path) -> Option<String> {
+    None
+}
+
 pub fn exec_to_command(
     exec: &str,
     entry_name: &str,
@@ -109,24 +133,41 @@ pub fn exec_to_command(
                             }
                         }
 
-                        // %f and %u behave the same in a file manager.
-                        Some('f' | 'u') => {
+                        // %f and %u behave the same in a file manager, except that %u
+                        // expects a URI, so remote (e.g. gvfs) paths are resolved back
+                        // to their native URI when possible.
+                        // TODO: files on remote file systems should be copied to a temporary local file.
+                        Some(field_code @ ('f' | 'u')) => {
                             if let Some(path) = path
                                 && !field_code_used
                             {
-                                // TODO: files on remote file systems should be copied to a temporary local file.
                                 batch_process = true;
                                 field_code_used = true;
-                                new_argument.push_str(path.as_bytes());
+                                match field_code {
+                                    'u' => match remote_uri_for_path(Path::new(path)) {
+                                        Some(uri) => new_argument.push_str(uri.as_bytes()),
+                                        None => new_argument.push_str(path.as_bytes()),
+                                    },
+                                    _ => new_argument.push_str(path.as_bytes()),
+                                }
                             }
                         }
 
-                        // %F and %U behave the same in a file manager.
-                        Some('F') | Some('U') => {
+                        // %F and %U behave the same in a file manager, except that %U
+                        // expects URIs (see the %u comment above).
+                        Some(field_code @ ('F' | 'U')) => {
                             if !field_code_used && new_argument.is_empty() {
                                 field_code_used = true;
                                 for path in path_opt.iter().map(AsRef::as_ref) {
-                                    args.push(BString::new(path.as_bytes().to_owned()));
+                                    match field_code {
+                                        'U' => match remote_uri_for_path(Path::new(path)) {
+                                            Some(uri) => args.push(BString::from(uri.into_bytes())),
+                                            None => {
+                                                args.push(BString::new(path.as_bytes().to_owned()))
+                                            }
+                                        },
+                                        _ => args.push(BString::new(path.as_bytes().to_owned())),
+                                    }
                                 }
                             }
                         }
